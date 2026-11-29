@@ -1,0 +1,205 @@
+name: Build Patched Alpha14 Lite APK (PowerStat Fix)
+
+on:
+  push:
+    branches:
+      - 'build/alpha14lite-powerstat-apk'
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Download apktool 2.11.1
+        run: |
+          curl -fsSL --retry 3 -o /tmp/apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar
+          java -jar /tmp/apktool.jar --version
+
+      - name: Patch and rebuild Alpha14 Lite APK
+        run: |
+          set -euo pipefail
+
+          cat <<'PY' > /tmp/patch_apk.py
+          import glob
+          import os
+          import re
+          import sys
+
+          out_dir = sys.argv[1]
+          patch_res = sys.argv[2] == "1"
+
+          smali_candidates = glob.glob(
+              os.path.join(out_dir, "smali*", "com", "omarea", "vtools", "activities", "ActivityPowerStat.smali")
+          )
+          assert len(smali_candidates) == 1, f"Expected 1 ActivityPowerStat.smali, got {smali_candidates}"
+          smali_path = smali_candidates[0]
+
+          with open(smali_path, "r", encoding="utf-8") as f:
+              smali = f.read()
+
+          m_start = smali.index(".method public final r()V")
+          m_end = smali.index(".end method", m_start)
+          body = smali[m_start:m_end]
+
+          pat1 = re.compile(
+              r'(const-string\s+(v\d+),\s+")select \* from \(select avg\(current\).*?\(max\(time\) - min\(time\)\) /3000 from records where session = \? and status in \(\?, \?\) and screen_on =0\) r order by current(")'
+          )
+
+          def rep1(m):
+              sq = r"\'" if r"\'" in m.group(0) else "'"
+              reg = m.group(2)
+              new_sql = (
+                  "select * from ("
+                  "select avg(current) AS current, avg(current * voltage) AS power, avg(temperature) as avg, min(temperature) as min, max(temperature) as max, package, mode, count(current) "
+                  "from records where session = ?1 and status in (?2, ?3) and screen_on = 1 "
+                  f"and package is not null and package != {sq}{sq} and package not like {sq}%:%{sq} and package not like {sq}% %{sq} and package not like {sq}%#%{sq} and package not like {sq}Notification%{sq} "
+                  f"and package not in ({sq}android{sq},{sq}com.android.systemui{sq},{sq}com.oplus.screenshot{sq},{sq}com.omarea.vtools{sq}) "
+                  "group by package, mode "
+                  "union all "
+                  f"select avg(current) AS current, avg(current * voltage) AS power, avg(temperature) as avg, min(temperature) as min, max(temperature) as max, {sq}\\u9501\\u5c4f{sq} as package, {sq}{sq} as mode, "
+                  "max(0, ((select max(cast(time as integer)) - min(cast(time as integer)) from records where session = ?4 and status in (?5, ?6)) / 3000) "
+                  "- (select count(1) from records where session = ?4 and status in (?5, ?6) and screen_on = 1)) "
+                  "from records where session = ?4 and status in (?5, ?6) and screen_on = 0 having count(1) > 0"
+                  ") r order by current"
+              )
+              return f'const-string {reg}, "{new_sql}"'
+
+          body, n1 = pat1.subn(rep1, body)
+          assert n1 == 1, f"Target 1 match count={n1}"
+
+          pat2 = re.compile(
+              r'const-string\s+(v\d+),\s+"select \(max\(time\) - min\(time\)\) / 1000 from records where session = \? and screen_on = 1 and status in \(\?, \?\)"'
+          )
+          body, n2 = pat2.subn(
+              r'const-string \1, "select count(1) from records where session = ? and screen_on = 1 and status in (?, ?)"',
+              body,
+          )
+          assert n2 == 1, f"Target 2 match count={n2}"
+
+          m2_after = re.search(
+              r'const-string\s+v\d+,\s+"select count\(1\) from records where session = \? and screen_on = 1 and status in \(\?, \?\)"',
+              body,
+          )
+          assert m2_after is not None
+
+          pat3 = re.compile(
+              r'(const-wide/16\s+([vp]\d+),\s+)0x1((?:\s*\r?\n\s*){1,4}long-to-int\s+[vp]\d+,\s+\2(?:\s*\r?\n\s*){1,4}mul-int/2addr\s+[vp]\d+,\s+[vp]\d+)'
+          )
+          tail = body[m2_after.end():]
+          tail, n3 = pat3.subn(r'\g<1>0x3\3', tail)
+          assert n3 == 1, f"Target 3 match count={n3}"
+          body = body[:m2_after.end()] + tail
+
+          with open(smali_path, "w", encoding="utf-8") as f:
+              f.write(smali[:m_start] + body + smali[m_end:])
+          print(f"Patched smali OK: {smali_path}")
+
+          if patch_res:
+              res_map = {
+                  "values": "Screen On",
+                  "values-zh": "亮屏时间",
+                  "values-zh-rCN": "亮屏时间",
+                  "values-zh-rTW": "亮屏時間",
+                  "values-zh-rHK": "亮屏時間",
+                  "values-b+zh+Hant": "亮屏時間",
+              }
+              updated = []
+              for folder, label in res_map.items():
+                  p = os.path.join(out_dir, "res", folder, "strings.xml")
+                  if os.path.isfile(p):
+                      with open(p, "r", encoding="utf-8") as f:
+                          txt = f.read()
+                      new_txt, cnt = re.subn(
+                          r'(<string name="power_used">).*?(</string>)',
+                          rf'\g<1>{label}\2',
+                          txt,
+                      )
+                      if cnt > 0:
+                          with open(p, "w", encoding="utf-8") as f:
+                              f.write(new_txt)
+                          updated.append(f"{folder}={label}")
+              print("Updated strings.xml:", updated)
+          PY
+
+          APK_SRC="release/星野SCENE-N1-2026.10-Alpha14Lite.apk"
+          if java -jar /tmp/apktool.jar d -f "$APK_SRC" -o /tmp/apk_full \
+             && python3 /tmp/patch_apk.py /tmp/apk_full 1 \
+             && java -jar /tmp/apktool.jar b /tmp/apk_full -o /tmp/unsigned.apk; then
+            echo "BUILD_MODE=full_res"
+          else
+            echo "FALLBACK_TO_RAW_RES=true"
+            rm -rf /tmp/apk_raw /tmp/unsigned.apk
+            java -jar /tmp/apktool.jar d -f -r "$APK_SRC" -o /tmp/apk_raw
+            python3 /tmp/patch_apk.py /tmp/apk_raw 0
+            java -jar /tmp/apktool.jar b /tmp/apk_raw -o /tmp/unsigned.apk
+            echo "BUILD_MODE=raw_res"
+          fi
+
+      - name: Zipalign, sign, and verify APK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)"
+          echo "Using build-tools: $BUILD_TOOLS"
+
+          "$BUILD_TOOLS/zipalign" -p -f 4 /tmp/unsigned.apk /tmp/aligned.apk
+          OUT_APK="/tmp/HoshinoScene-N1-Alpha14Lite-PowerStatFix.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks app/keystore/hoshino.jks \
+            --ks-key-alias HoshinoSCENEOPPO \
+            --ks-pass pass:pass1234 \
+            --key-pass pass:pass1234 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" \
+            /tmp/aligned.apk
+
+          "$BUILD_TOOLS/zipalign" -c -p 4 "$OUT_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK"
+
+          python3 - <<'PY'
+          import zipfile
+
+          apk = "/tmp/HoshinoScene-N1-Alpha14Lite-PowerStatFix.apk"
+          with zipfile.ZipFile(apk) as z, open(apk, "rb") as f:
+              for info in z.infolist():
+                  if info.filename == "resources.arsc" or info.filename.endswith(".so"):
+                      f.seek(info.header_offset + 26)
+                      fn_len = int.from_bytes(f.read(2), "little")
+                      ex_len = int.from_bytes(f.read(2), "little")
+                      data_off = info.header_offset + 30 + fn_len + ex_len
+                      assert info.compress_type == 0, f"{info.filename} compressed ({info.compress_type})"
+                      if info.filename == "resources.arsc":
+                          assert data_off % 4 == 0, f"resources.arsc unaligned: {data_off}"
+                      else:
+                          assert data_off % 4096 == 0, f"{info.filename} not 4KB aligned: {data_off}"
+                      print(f"ALIGN OK: {info.filename} compress=0 data_off={data_off}")
+
+              dex = z.read("classes.dex")
+              assert b"select count(1) from records where session = ? and screen_on = 1 and status in (?, ?)" in dex
+              assert b"having count(1) > 0" in dex
+              assert b"(max(time) - min(time)) / 1000" not in dex
+              assert b"(max(time) - min(time)) /3000" not in dex
+              print("DEX SQL VERIFY: OK")
+          PY
+
+          sha256sum "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload patched APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpha14lite-powerstat-fix
+          path: /tmp/HoshinoScene-N1-Alpha14Lite-PowerStatFix.apk
+          if-no-files-found: error
