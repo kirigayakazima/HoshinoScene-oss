@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">双电芯电量校准</string>
+    <string name="xposed_description">自适应双电池电量显示校准（纯显示层无损 Hook，越用越准）</string>
+</resources>

@@ -1,0 +1,150 @@
+name: Build Adaptive Battery Gauge LSPosed APK
+
+on:
+  push:
+    branches:
+      - 'build/adaptive-battery-gauge-lsposed'
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Run JVM Self-Test (GaugeSelfTest)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/test_classes
+          javac -encoding UTF-8 -d /tmp/test_classes \
+            module/src/com/abg/battery/gauge/AdaptiveGaugeModel.java \
+            module/src/com/abg/battery/gauge/OnlineGaugeEstimator.java \
+            module/test/GaugeSelfTest.java
+          java -cp /tmp/test_classes GaugeSelfTest
+
+      - name: Compile, Dex, Zipalign, Sign, and Verify APK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)"
+          PLATFORM_DIR="$(ls -d "$SDK_ROOT"/platforms/android-* | sort -V | tail -n 1)"
+          ANDROID_JAR="$PLATFORM_DIR/android.jar"
+          echo "Using build-tools: $BUILD_TOOLS"
+          echo "Using android.jar: $ANDROID_JAR"
+
+          mkdir -p /tmp/build/xposed_stub /tmp/build/gen /tmp/build/classes /tmp/build/dex
+
+          find xposed_stub -name "*.java" > /tmp/build/xposed_sources.txt
+          javac -encoding UTF-8 -source 11 -target 11 \
+            -cp "$ANDROID_JAR" \
+            -d /tmp/build/xposed_stub \
+            @/tmp/build/xposed_sources.txt
+
+          "$BUILD_TOOLS/aapt2" compile --dir module/res -o /tmp/build/res.zip
+          "$BUILD_TOOLS/aapt2" link \
+            -o /tmp/build/res.apk \
+            --manifest module/AndroidManifest.xml \
+            -I "$ANDROID_JAR" \
+            -A module/assets \
+            --java /tmp/build/gen \
+            --min-sdk-version 29 \
+            --target-sdk-version 36 \
+            /tmp/build/res.zip
+
+          find /tmp/build/gen module/src -name "*.java" > /tmp/build/sources.txt
+          javac -encoding UTF-8 -source 11 -target 11 \
+            -cp "$ANDROID_JAR:/tmp/build/xposed_stub" \
+            -d /tmp/build/classes \
+            @/tmp/build/sources.txt
+
+          find /tmp/build/classes -name "*.class" > /tmp/build/classes.txt
+          "$BUILD_TOOLS/d8" --release --min-api 29 --lib "$ANDROID_JAR" --output /tmp/build/dex @/tmp/build/classes.txt
+
+          cp /tmp/build/res.apk /tmp/build/unsigned.apk
+          (cd /tmp/build/dex && zip -0 -u /tmp/build/unsigned.apk classes*.dex)
+
+          "$BUILD_TOOLS/zipalign" -p -f 4 /tmp/build/unsigned.apk /tmp/build/aligned.apk
+          OUT_APK="/tmp/AdaptiveBatteryGauge-v1.0.0.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks keystore/hoshino.jks \
+            --ks-key-alias HoshinoSCENEOPPO \
+            --ks-pass pass:pass1234 \
+            --key-pass pass:pass1234 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" \
+            /tmp/build/aligned.apk
+
+          "$BUILD_TOOLS/zipalign" -c -p 4 "$OUT_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK"
+
+          python3 - <<'PY'
+          import struct
+          import zipfile
+
+          def read_uleb128(data, offset):
+              result = 0
+              shift = 0
+              while True:
+                  b = data[offset]
+                  offset += 1
+                  result |= (b & 0x7F) << shift
+                  if (b & 0x80) == 0:
+                      return result, offset
+                  shift += 7
+
+          def parse_defined_classes(dex):
+              string_ids_size, string_ids_off = struct.unpack_from("<II", dex, 56)
+              type_ids_size, type_ids_off = struct.unpack_from("<II", dex, 64)
+              class_defs_size, class_defs_off = struct.unpack_from("<II", dex, 96)
+
+              def get_string(idx):
+                  str_data_off, = struct.unpack_from("<I", dex, string_ids_off + idx * 4)
+                  _, text_off = read_uleb128(dex, str_data_off)
+                  end = dex.index(0, text_off)
+                  return dex[text_off:end].decode("utf-8", errors="replace")
+
+              def get_type(type_idx):
+                  desc_idx, = struct.unpack_from("<I", dex, type_ids_off + type_idx * 4)
+                  return get_string(desc_idx)
+
+              defined = set()
+              for i in range(class_defs_size):
+                  class_idx, = struct.unpack_from("<I", dex, class_defs_off + i * 32)
+                  defined.add(get_type(class_idx))
+              return defined
+
+          apk = "/tmp/AdaptiveBatteryGauge-v1.0.0.apk"
+          with zipfile.ZipFile(apk) as z:
+              names = set(z.namelist())
+              for req in ("AndroidManifest.xml", "assets/xposed_init", "classes.dex", "resources.arsc"):
+                  assert req in names, f"Missing {req} in APK! Present: {sorted(names)}"
+              xinit = z.read("assets/xposed_init").decode("utf-8").strip()
+              assert xinit == "com.abg.battery.gauge.BatteryHookEntry", f"Bad xposed_init: {xinit!r}"
+              dex = z.read("classes.dex")
+              assert b"AdaptiveBatteryGauge" in dex
+              defined_classes = parse_defined_classes(dex)
+              assert "Lcom/abg/battery/gauge/BatteryHookEntry;" in defined_classes, defined_classes
+              assert "Lcom/abg/battery/gauge/MainActivity;" in defined_classes, defined_classes
+              xposed_defined = [c for c in defined_classes if c.startswith("Lde/robv/android/xposed/")]
+              assert not xposed_defined, f"Xposed stub classes bundled into classes.dex: {xposed_defined}"
+              print("APK STRUCTURE VERIFY: OK ->", sorted(names), "defined_classes=", len(defined_classes))
+          PY
+
+          sha256sum "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload LSPosed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adaptive-battery-gauge-apk
+          path: /tmp/AdaptiveBatteryGauge-v1.0.0.apk
+          if-no-files-found: error
