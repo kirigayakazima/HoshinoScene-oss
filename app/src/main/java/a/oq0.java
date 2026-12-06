@@ -31,7 +31,11 @@ public final class oq0 {
     }
 
     public static int c() {
-        return ((java.lang.Number) c.a()).intValue();
+        int cap = ((java.lang.Number) c.a()).intValue();
+        if (cap <= 5500 && g > 0.0d && g < 5.0d && a.fs1.s((java.lang.String) a.la0.e.a(), false)) {
+            return cap * 2;
+        }
+        return cap;
     }
 
     public static double d() {

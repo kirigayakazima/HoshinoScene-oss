@@ -223,7 +223,14 @@ public final class au extends android.database.sqlite.SQLiteOpenHelper {
 
     public final a.l61 j(int i) {
         m();
-        android.database.Cursor rawQuery = ((android.database.sqlite.SQLiteDatabase) this.d).rawQuery("select a.*, b.p, b.used from (select session as s, min(time), max(time) from records where session = ? group by session) as a left join (select session as s, avg(current * voltage) as p, count(1) as used from records where session = ? and screen_on = 1 and status in (?, ?) group by session) as b on a.s = b.s", new java.lang.String[]{a.ii1.d("", i), a.ii1.d("", i), "3", "4"});
+        android.database.Cursor rawQuery = ((android.database.sqlite.SQLiteDatabase) this.d).rawQuery(
+                "with ordered as (select session, cast(time as integer) as ts, lead(cast(time as integer)) over (order by cast(time as integer)) as next_ts, screen_on, lead(screen_on) over (order by cast(time as integer)) as next_on, package, lead(package) over (order by cast(time as integer)) as next_pkg, current, lead(current) over (order by cast(time as integer)) as next_cur, voltage, lead(voltage) over (order by cast(time as integer)) as next_vol from records where session = ?2 and status in (?3, ?4)), "
+                        + "spans as (select session as s, current, next_cur, voltage, next_vol, next_on, case when screen_on = 1 and next_on = 1 and next_ts > ts then case when (next_ts - ts) <= 15000 then (next_ts - ts) when package = next_pkg and (next_ts - ts) <= 7200000 then (next_ts - ts) when (next_ts - ts) <= 600000 then (next_ts - ts) else 3000 end when screen_on = 1 then 3000 else 0 end as on_ms from ordered) "
+                        + "select a.*, b.p, b.used from (select session as s, min(time), max(time) from records where session = ?1 group by session) as a left join ("
+                        + "select s, case when sum(on_ms) > 0 then sum((case when next_on = 1 and on_ms > 15000 and next_cur is not null and next_vol is not null then (current * voltage + next_cur * next_vol) * 0.5 else current * voltage end) * on_ms) / sum(on_ms) else 0 end as p, cast(round(sum(on_ms) / 3000.0) as integer) as used "
+                        + "from spans where on_ms > 0 group by s"
+                        + ") as b on a.s = b.s",
+                new java.lang.String[]{a.ii1.d("", i), a.ii1.d("", i), "3", "4"});
         try {
             if (!rawQuery.moveToNext()) {
                 rawQuery.close();
@@ -262,7 +269,14 @@ public final class au extends android.database.sqlite.SQLiteOpenHelper {
             default:
                 m();
                 java.util.ArrayList arrayList2 = new java.util.ArrayList();
-                rawQuery = ((android.database.sqlite.SQLiteDatabase) this.d).rawQuery("select a.*, b.p, b.used from (select session as s, min(time), max(time) from records group by session) as a left join (select session as s, avg(current * voltage) as p, count(1) as used from records where screen_on = 1 and status in (?, ?) group by session) as b on a.s = b.s", new java.lang.String[]{"3", "4"});
+                rawQuery = ((android.database.sqlite.SQLiteDatabase) this.d).rawQuery(
+                        "with ordered as (select session, cast(time as integer) as ts, lead(cast(time as integer)) over (partition by session order by cast(time as integer)) as next_ts, screen_on, lead(screen_on) over (partition by session order by cast(time as integer)) as next_on, package, lead(package) over (partition by session order by cast(time as integer)) as next_pkg, current, lead(current) over (partition by session order by cast(time as integer)) as next_cur, voltage, lead(voltage) over (partition by session order by cast(time as integer)) as next_vol from records where status in (?1, ?2)), "
+                                + "spans as (select session as s, current, next_cur, voltage, next_vol, next_on, case when screen_on = 1 and next_on = 1 and next_ts > ts then case when (next_ts - ts) <= 15000 then (next_ts - ts) when package = next_pkg and (next_ts - ts) <= 7200000 then (next_ts - ts) when (next_ts - ts) <= 600000 then (next_ts - ts) else 3000 end when screen_on = 1 then 3000 else 0 end as on_ms from ordered) "
+                                + "select a.*, b.p, b.used from (select session as s, min(time), max(time) from records group by session) as a left join ("
+                                + "select s, case when sum(on_ms) > 0 then sum((case when next_on = 1 and on_ms > 15000 and next_cur is not null and next_vol is not null then (current * voltage + next_cur * next_vol) * 0.5 else current * voltage end) * on_ms) / sum(on_ms) else 0 end as p, cast(round(sum(on_ms) / 3000.0) as integer) as used "
+                                + "from spans where on_ms > 0 group by s"
+                                + ") as b on a.s = b.s",
+                        new java.lang.String[]{"3", "4"});
                 while (rawQuery.moveToNext()) {
                     try {
                         arrayList2.add(new a.l61(0, rawQuery));

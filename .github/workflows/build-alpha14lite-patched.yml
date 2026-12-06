@@ -38,12 +38,16 @@ jobs:
           out_dir = sys.argv[1]
           patch_res = sys.argv[2] == "1"
 
-          smali_candidates = glob.glob(
-              os.path.join(out_dir, "smali*", "com", "omarea", "vtools", "activities", "ActivityPowerStat.smali")
-          )
-          assert len(smali_candidates) == 1, f"Expected 1 ActivityPowerStat.smali, got {smali_candidates}"
-          smali_path = smali_candidates[0]
+          def find_single(rel_parts):
+              candidates = glob.glob(os.path.join(out_dir, "smali*", *rel_parts))
+              assert len(candidates) == 1, f"Expected 1 {rel_parts[-1]}, got {candidates}"
+              return candidates[0]
 
+          def esc(sql, sq):
+              return sql.replace("'", sq)
+
+          # --- 1. Patch ActivityPowerStat.smali ---
+          smali_path = find_single(("com", "omarea", "vtools", "activities", "ActivityPowerStat.smali"))
           with open(smali_path, "r", encoding="utf-8") as f:
               smali = f.read()
 
@@ -59,17 +63,54 @@ jobs:
               sq = r"\'" if r"\'" in m.group(0) else "'"
               reg = m.group(2)
               new_sql = (
-                  "select * from ("
-                  "select avg(current) AS current, avg(current * voltage) AS power, avg(temperature) as avg, min(temperature) as min, max(temperature) as max, package, mode, count(current) "
-                  "from records where session = ?1 and status in (?2, ?3) and screen_on = 1 "
-                  f"and package is not null and package != {sq}{sq} and package not like {sq}%:%{sq} and package not like {sq}% %{sq} and package not like {sq}%#%{sq} and package not like {sq}Notification%{sq} "
-                  f"and package not in ({sq}android{sq},{sq}com.android.systemui{sq},{sq}com.oplus.screenshot{sq},{sq}com.omarea.vtools{sq}) "
-                  "group by package, mode "
+                  "with ordered as ("
+                  "select cast(time as integer) as ts, "
+                  "lead(cast(time as integer)) over (order by cast(time as integer)) as next_ts, "
+                  "screen_on, "
+                  "lead(screen_on) over (order by cast(time as integer)) as next_on, "
+                  "package, "
+                  "lead(package) over (order by cast(time as integer)) as next_pkg, "
+                  "mode, current, "
+                  "lead(current) over (order by cast(time as integer)) as next_cur, "
+                  "voltage, "
+                  "lead(voltage) over (order by cast(time as integer)) as next_vol, "
+                  "temperature "
+                  "from records where session = ?1 and status in (?2, ?3)"
+                  "), spans as ("
+                  "select ts, next_ts, screen_on, next_on, package, mode, current, next_cur, voltage, next_vol, temperature, "
+                  "case when screen_on = 1 and next_on = 1 and next_ts > ts then "
+                  "case when (next_ts - ts) <= 15000 then (next_ts - ts) "
+                  "when package = next_pkg and (next_ts - ts) <= 7200000 then (next_ts - ts) "
+                  "when (next_ts - ts) <= 600000 then (next_ts - ts) else 3000 end "
+                  "when screen_on = 1 then 3000 else 0 end as on_ms, "
+                  "case when screen_on = 0 and next_ts > ts then "
+                  "case when next_on = 0 then min(next_ts - ts, 3600000) else min(next_ts - ts, 60000) end "
+                  "when screen_on = 0 then 3000 else 0 end as off_w "
+                  "from ordered"
+                  ") select * from ("
+                  "select "
+                  "cast(round(sum((case when next_on = 1 and on_ms > 15000 and next_cur is not null then (current + next_cur) * 0.5 else current end) * 1.0 * on_ms) / sum(on_ms)) as integer) as current, "
+                  "sum((case when next_on = 1 and on_ms > 15000 and next_cur is not null and next_vol is not null then (current * voltage + next_cur * next_vol) * 0.5 else current * voltage end) * on_ms) / sum(on_ms) as power, "
+                  "avg(temperature) as avg, min(temperature) as min, max(temperature) as max, package, mode, "
+                  "max(1, cast(round(sum(on_ms) / 3000.0) as integer)) as cnt "
+                  "from spans where screen_on = 1 "
+                  + esc(
+                      "and package is not null and package != '' and package not like '%:%' and package not like '% %' and package not like '%#%' and package not like 'Notification%' "
+                      "and package not in ('android','com.android.systemui','com.oplus.screenshot','com.omarea.vtools') ",
+                      sq,
+                  )
+                  + "group by package, mode "
                   "union all "
-                  f"select avg(current) AS current, avg(current * voltage) AS power, avg(temperature) as avg, min(temperature) as min, max(temperature) as max, {sq}\\u9501\\u5c4f{sq} as package, {sq}{sq} as mode, "
-                  "max(0, ((select max(cast(time as integer)) - min(cast(time as integer)) from records where session = ?4 and status in (?5, ?6)) / 3000) "
-                  "- (select count(1) from records where session = ?4 and status in (?5, ?6) and screen_on = 1)) "
-                  "from records where session = ?4 and status in (?5, ?6) and screen_on = 0 having count(1) > 0"
+                  "select "
+                  "cast(round(sum((case when next_on = 0 and next_ts - ts > 600000 and next_cur is not null then (case when abs(current) <= abs(next_cur) then current else next_cur end) else current end) * 1.0 * off_w) / sum(off_w)) as integer) as current, "
+                  "sum((case when next_on = 0 and next_ts - ts > 600000 and next_cur is not null and next_vol is not null then (case when abs(current * voltage) <= abs(next_cur * next_vol) then current * voltage else next_cur * next_vol end) else current * voltage end) * off_w) / sum(off_w) as power, "
+                  "avg(case when screen_on = 0 then temperature end) as avg, "
+                  "min(case when screen_on = 0 then temperature end) as min, "
+                  "max(case when screen_on = 0 then temperature end) as max, "
+                  f"{sq}\\u9501\\u5c4f{sq} as package, {sq}{sq} as mode, "
+                  "max(0, cast(round(((max(ts) - min(ts)) - sum(on_ms)) / 3000.0) as integer)) as cnt "
+                  "from spans where (?4 is not null and ?5 is not null and ?6 is not null) "
+                  "having sum(case when screen_on = 0 then 1 else 0 end) > 0 and sum(off_w) > 0"
                   ") r order by current"
               )
               return f'const-string {reg}, "{new_sql}"'
@@ -80,14 +121,16 @@ jobs:
           pat2 = re.compile(
               r'const-string\s+(v\d+),\s+"select \(max\(time\) - min\(time\)\) / 1000 from records where session = \? and screen_on = 1 and status in \(\?, \?\)"'
           )
-          body, n2 = pat2.subn(
-              r'const-string \1, "select count(1) from records where session = ? and screen_on = 1 and status in (?, ?)"',
-              body,
+          screen_on_sql = (
+              "with ordered as (select cast(time as integer) as ts, lead(cast(time as integer)) over (order by cast(time as integer)) as next_ts, screen_on, lead(screen_on) over (order by cast(time as integer)) as next_on, package, lead(package) over (order by cast(time as integer)) as next_pkg from records where session = ?1 and status in (?2, ?3)), "
+              "spans as (select screen_on, case when screen_on = 1 and next_on = 1 and next_ts > ts then case when (next_ts - ts) <= 15000 then (next_ts - ts) when package = next_pkg and (next_ts - ts) <= 7200000 then (next_ts - ts) when (next_ts - ts) <= 600000 then (next_ts - ts) else 3000 end when screen_on = 1 then 3000 else 0 end as on_ms from ordered) "
+              "select coalesce(cast(round(sum(on_ms) / 3000.0) as integer), 0) from spans where screen_on = 1"
           )
+          body, n2 = pat2.subn(rf'const-string \1, "{screen_on_sql}"', body)
           assert n2 == 1, f"Target 2 match count={n2}"
 
           m2_after = re.search(
-              r'const-string\s+v\d+,\s+"select count\(1\) from records where session = \? and screen_on = 1 and status in \(\?, \?\)"',
+              r'const-string\s+v\d+,\s+"with ordered as \(select cast\(time as integer\) as ts.*?screen_on = 1"',
               body,
           )
           assert m2_after is not None
@@ -98,11 +141,132 @@ jobs:
           tail = body[m2_after.end():]
           tail, n3 = pat3.subn(r'\g<1>0x3\3', tail)
           assert n3 == 1, f"Target 3 match count={n3}"
+
+          pat4 = re.compile(
+              r'const-string\s+(v\d+),\s+"select avg\(current \* voltage\) AS power from records where session = \? and status in \(\?, \?\) and screen_on = 1"'
+          )
+          avg_power_sql = (
+              "with ordered as (select cast(time as integer) as ts, lead(cast(time as integer)) over (order by cast(time as integer)) as next_ts, screen_on, lead(screen_on) over (order by cast(time as integer)) as next_on, package, lead(package) over (order by cast(time as integer)) as next_pkg, current, lead(current) over (order by cast(time as integer)) as next_cur, voltage, lead(voltage) over (order by cast(time as integer)) as next_vol from records where session = ?1 and status in (?2, ?3)), "
+              "spans as (select screen_on, next_on, current, next_cur, voltage, next_vol, case when screen_on = 1 and next_on = 1 and next_ts > ts then case when (next_ts - ts) <= 15000 then (next_ts - ts) when package = next_pkg and (next_ts - ts) <= 7200000 then (next_ts - ts) when (next_ts - ts) <= 600000 then (next_ts - ts) else 3000 end when screen_on = 1 then 3000 else 0 end as on_ms from ordered) "
+              "select coalesce(case when sum(on_ms) > 0 then sum((case when next_on = 1 and on_ms > 15000 and next_cur is not null and next_vol is not null then (current * voltage + next_cur * next_vol) * 0.5 else current * voltage end) * on_ms) / sum(on_ms) else 0 end, 0) as power from spans where screen_on = 1"
+          )
+          tail, n4 = pat4.subn(rf'const-string \1, "{avg_power_sql}"', tail)
+          assert n4 == 1, f"Target 4 match count={n4}"
           body = body[:m2_after.end()] + tail
 
           with open(smali_path, "w", encoding="utf-8") as f:
               f.write(smali[:m_start] + body + smali[m_end:])
           print(f"Patched smali OK: {smali_path}")
+
+          # --- 2. Patch a/au.smali ---
+          au_path = find_single(("a", "au.smali"))
+          with open(au_path, "r", encoding="utf-8") as f:
+              au_smali = f.read()
+
+          au_j_sql = (
+              "with ordered as (select session, cast(time as integer) as ts, lead(cast(time as integer)) over (order by cast(time as integer)) as next_ts, screen_on, lead(screen_on) over (order by cast(time as integer)) as next_on, package, lead(package) over (order by cast(time as integer)) as next_pkg, current, lead(current) over (order by cast(time as integer)) as next_cur, voltage, lead(voltage) over (order by cast(time as integer)) as next_vol from records where session = ?2 and status in (?3, ?4)), "
+              "spans as (select session as s, current, next_cur, voltage, next_vol, next_on, case when screen_on = 1 and next_on = 1 and next_ts > ts then case when (next_ts - ts) <= 15000 then (next_ts - ts) when package = next_pkg and (next_ts - ts) <= 7200000 then (next_ts - ts) when (next_ts - ts) <= 600000 then (next_ts - ts) else 3000 end when screen_on = 1 then 3000 else 0 end as on_ms from ordered) "
+              "select a.*, b.p, b.used from (select session as s, min(time), max(time) from records where session = ?1 group by session) as a left join ("
+              "select s, case when sum(on_ms) > 0 then sum((case when next_on = 1 and on_ms > 15000 and next_cur is not null and next_vol is not null then (current * voltage + next_cur * next_vol) * 0.5 else current * voltage end) * on_ms) / sum(on_ms) else 0 end as p, cast(round(sum(on_ms) / 3000.0) as integer) as used "
+              "from spans where on_ms > 0 group by s"
+              ") as b on a.s = b.s"
+          )
+          pat_au_j = re.compile(
+              r'const-string\s+(v\d+),\s+"select a\.\*, b\.p, b\.used from \(select session as s, min\(time\), max\(time\) from records where session = \? group by session\) as a left join \(select session as s, avg\(current \* voltage\) as p, count\(1\) as used from records where session = \? and screen_on = 1 and status in \(\?, \?\) group by session\) as b on a\.s = b\.s"'
+          )
+          au_smali, nj = pat_au_j.subn(rf'const-string \1, "{au_j_sql}"', au_smali)
+          assert nj == 1, f"Target au.j match count={nj}"
+
+          au_k_sql = (
+              "with ordered as (select session, cast(time as integer) as ts, lead(cast(time as integer)) over (partition by session order by cast(time as integer)) as next_ts, screen_on, lead(screen_on) over (partition by session order by cast(time as integer)) as next_on, package, lead(package) over (partition by session order by cast(time as integer)) as next_pkg, current, lead(current) over (partition by session order by cast(time as integer)) as next_cur, voltage, lead(voltage) over (partition by session order by cast(time as integer)) as next_vol from records where status in (?1, ?2)), "
+              "spans as (select session as s, current, next_cur, voltage, next_vol, next_on, case when screen_on = 1 and next_on = 1 and next_ts > ts then case when (next_ts - ts) <= 15000 then (next_ts - ts) when package = next_pkg and (next_ts - ts) <= 7200000 then (next_ts - ts) when (next_ts - ts) <= 600000 then (next_ts - ts) else 3000 end when screen_on = 1 then 3000 else 0 end as on_ms from ordered) "
+              "select a.*, b.p, b.used from (select session as s, min(time), max(time) from records group by session) as a left join ("
+              "select s, case when sum(on_ms) > 0 then sum((case when next_on = 1 and on_ms > 15000 and next_cur is not null and next_vol is not null then (current * voltage + next_cur * next_vol) * 0.5 else current * voltage end) * on_ms) / sum(on_ms) else 0 end as p, cast(round(sum(on_ms) / 3000.0) as integer) as used "
+              "from spans where on_ms > 0 group by s"
+              ") as b on a.s = b.s"
+          )
+          pat_au_k = re.compile(
+              r'const-string\s+(v\d+),\s+"select a\.\*, b\.p, b\.used from \(select session as s, min\(time\), max\(time\) from records group by session\) as a left join \(select session as s, avg\(current \* voltage\) as p, count\(1\) as used from records where screen_on = 1 and status in \(\?, \?\) group by session\) as b on a\.s = b\.s"'
+          )
+          au_smali, nk = pat_au_k.subn(rf'const-string \1, "{au_k_sql}"', au_smali)
+          assert nk == 1, f"Target au.k match count={nk}"
+
+          with open(au_path, "w", encoding="utf-8") as f:
+              f.write(au_smali)
+          print(f"Patched smali OK: {au_path}")
+
+          # --- 3. Patch a/oq0.smali ---
+          oq0_path = find_single(("a", "oq0.smali"))
+          with open(oq0_path, "r", encoding="utf-8") as f:
+              oq0_smali = f.read()
+
+          new_oq0_c = """.method public static c()I
+              .locals 5
+
+              sget-object v0, La/oq0;->c:La/vj1;
+
+              invoke-virtual {v0}, La/vj1;->a()Ljava/lang/Object;
+
+              move-result-object v0
+
+              check-cast v0, Ljava/lang/Number;
+
+              invoke-virtual {v0}, Ljava/lang/Number;->intValue()I
+
+              move-result v0
+
+              const/16 v1, 0x157c
+
+              if-gt v0, v1, :cond_0
+
+              sget-wide v1, La/oq0;->g:D
+
+              const-wide/16 v3, 0x0
+
+              cmpl-double v3, v1, v3
+
+              if-lez v3, :cond_0
+
+              const-wide/high16 v3, 0x4014000000000000L    # 5.0
+
+              cmpg-double v1, v1, v3
+
+              if-gez v1, :cond_0
+
+              sget-object v1, Lcom/omarea/Scene;->c:La/cp;
+
+              sget-object v1, La/la0;->e:La/vj1;
+
+              invoke-virtual {v1}, La/vj1;->a()Ljava/lang/Object;
+
+              move-result-object v1
+
+              check-cast v1, Ljava/lang/String;
+
+              const/4 v2, 0x0
+
+              invoke-static {v1, v2}, La/fs1;->s(Ljava/lang/String;Z)Z
+
+              move-result v1
+
+              if-eqz v1, :cond_0
+
+              mul-int/lit8 v0, v0, 0x2
+
+              :cond_0
+              return v0
+          .end method"""
+          new_oq0_c = "\n".join(line[10:] if line.startswith("          ") else line for line in new_oq0_c.splitlines())
+          pat_oq0_c = re.compile(
+              r"\.method public static c\(\)I\s+\.locals 1\s+sget-object v0, La/oq0;->c:La/vj1;.*?return v0\s+\.end method",
+              re.S,
+          )
+          oq0_smali, noq = pat_oq0_c.subn(new_oq0_c, oq0_smali)
+          assert noq == 1, f"Target oq0.c match count={noq}"
+
+          with open(oq0_path, "w", encoding="utf-8") as f:
+              f.write(oq0_smali)
+          print(f"Patched smali OK: {oq0_path}")
 
           if patch_res:
               res_map = {
@@ -153,7 +317,7 @@ jobs:
           echo "Using build-tools: $BUILD_TOOLS"
 
           "$BUILD_TOOLS/zipalign" -p -f 4 /tmp/unsigned.apk /tmp/aligned.apk
-          OUT_APK="/tmp/HoshinoScene-N1-Alpha14Lite-PowerStatFix.apk"
+          OUT_APK="/tmp/HoshinoScene-N1-Alpha14Lite-PowerStatFix-v2.apk"
           "$BUILD_TOOLS/apksigner" sign \
             --ks app/keystore/hoshino.jks \
             --ks-key-alias HoshinoSCENEOPPO \
@@ -171,7 +335,7 @@ jobs:
           python3 - <<'PY'
           import zipfile
 
-          apk = "/tmp/HoshinoScene-N1-Alpha14Lite-PowerStatFix.apk"
+          apk = "/tmp/HoshinoScene-N1-Alpha14Lite-PowerStatFix-v2.apk"
           with zipfile.ZipFile(apk) as z, open(apk, "rb") as f:
               for info in z.infolist():
                   if info.filename == "resources.arsc" or info.filename.endswith(".so"):
@@ -186,11 +350,14 @@ jobs:
                           assert data_off % 4096 == 0, f"{info.filename} not 4KB aligned: {data_off}"
                       print(f"ALIGN OK: {info.filename} compress=0 data_off={data_off}")
 
-              dex = z.read("classes.dex")
-              assert b"select count(1) from records where session = ? and screen_on = 1 and status in (?, ?)" in dex
-              assert b"having count(1) > 0" in dex
-              assert b"(max(time) - min(time)) / 1000" not in dex
-              assert b"(max(time) - min(time)) /3000" not in dex
+              dex_bytes = b"".join(
+                  z.read(name) for name in z.namelist() if name.startswith("classes") and name.endswith(".dex")
+              )
+              assert b"lead(cast(time as integer))" in dex_bytes
+              assert b"having sum(case when screen_on = 0 then 1 else 0 end) > 0" in dex_bytes
+              assert b"(max(time) - min(time)) / 1000" not in dex_bytes
+              assert b"(max(time) - min(time)) /3000" not in dex_bytes
+              assert b"select count(1) from records where session = ? and screen_on = 1 and status in (?, ?)" not in dex_bytes
               print("DEX SQL VERIFY: OK")
           PY
 
@@ -200,6 +367,6 @@ jobs:
       - name: Upload patched APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: alpha14lite-powerstat-fix
-          path: /tmp/HoshinoScene-N1-Alpha14Lite-PowerStatFix.apk
+          name: alpha14lite-powerstat-fix-v2
+          path: /tmp/HoshinoScene-N1-Alpha14Lite-PowerStatFix-v2.apk
           if-no-files-found: error
